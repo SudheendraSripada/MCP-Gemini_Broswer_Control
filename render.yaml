@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: mcp-gemini-browser-relay
+    runtime: node
+    plan: free
+    rootDir: relay-server
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MASTER_SECRET
+        generateValue: true
+      - key: ADMIN_PASSWORD
+        generateValue: true

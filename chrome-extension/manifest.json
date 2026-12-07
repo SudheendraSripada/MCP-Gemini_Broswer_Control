@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini MCP Browser Relay",
+  "version": "1.0.0",
+  "description": "Authenticated WebSocket bridge connecting Chrome to your Render MCP Browser Relay for Gemini Web.",
+  "permissions": [
+    "tabs",
+    "activeTab",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Gemini MCP Browser Relay"
+  }
+}
