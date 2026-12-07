@@ -1,17 +1,34 @@
-const HEARTBEAT_INTERVAL_MS = 15_000;
+const HEARTBEAT_INTERVAL_MS = 20_000;
 
 let ws = null;
-let currentWsUrl = '';
+let activeUrl = '';
+let activeToken = '';
 let shouldBeConnected = false;
 let isConnecting = false;
 let reconnectAttempt = 0;
 let reconnectTimer = null;
 let heartbeatTimer = null;
 
+function normalizeRelayUrl(rawUrl) {
+  return String(rawUrl || '').trim().replace(/\/+$/, '');
+}
+
+function buildWsUrl(relayUrl, token) {
+  const normalized = normalizeRelayUrl(relayUrl);
+  const wsBase = normalized.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+  return `${wsBase}/ws?token=${encodeURIComponent(token)}`;
+}
+
 function notifyStatus(status, lastError) {
   chrome.runtime
     .sendMessage({ target: 'background', type: 'offscreenStatus', status, lastError })
     .catch(() => {});
+}
+
+function getCurrentStatus() {
+  if (ws && ws.readyState === WebSocket.OPEN) return 'connected';
+  if (ws && ws.readyState === WebSocket.CONNECTING) return 'connecting';
+  return shouldBeConnected ? 'reconnecting' : 'disconnected';
 }
 
 function stopHeartbeat() {
@@ -43,7 +60,7 @@ function clearReconnect() {
   }
 }
 
-function disconnectSocket() {
+function disconnectSocket(reason = 'Master switch OFF') {
   shouldBeConnected = false;
   clearReconnect();
   stopHeartbeat();
@@ -53,47 +70,80 @@ function disconnectSocket() {
     ws = null;
     try {
       old.onclose = null;
-      old.close(1000, 'Master switch OFF');
+      old.close(1000, reason);
     } catch {
       // ignore
     }
   }
+  activeUrl = '';
+  activeToken = '';
   notifyStatus('disconnected', '');
 }
 
 function scheduleReconnect() {
   clearReconnect();
-  if (!shouldBeConnected || !currentWsUrl) return;
+  if (!shouldBeConnected || !activeUrl || !activeToken) return;
   const delay = Math.min(15_000, 2000 * 2 ** Math.min(reconnectAttempt, 3));
   reconnectAttempt += 1;
   notifyStatus('reconnecting');
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    connectSocket();
+    connectSocket({ relayUrl: activeUrl, pairingToken: activeToken });
   }, delay);
 }
 
-function connectSocket() {
-  if (!shouldBeConnected || !currentWsUrl) {
-    disconnectSocket();
-    return;
-  }
-  if (isConnecting) return;
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+function connectSocket({ relayUrl, pairingToken }) {
+  const normalizedUrl = normalizeRelayUrl(relayUrl);
+  const token = String(pairingToken || '').trim();
+
+  if (!normalizedUrl || !token) {
+    disconnectSocket('Missing relayUrl or pairingToken');
     return;
   }
 
+  // Strictly idempotent: if already OPEN or CONNECTING with exact same URL & token, do nothing
+  if (
+    ws &&
+    (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) &&
+    activeUrl === normalizedUrl &&
+    activeToken === token
+  ) {
+    notifyStatus(getCurrentStatus());
+    return;
+  }
+
+  if (isConnecting) return;
+
+  // Credentials changed while an older socket was open/connecting: close old cleanly first
+  if (ws) {
+    const old = ws;
+    ws = null;
+    stopHeartbeat();
+    try {
+      old.onclose = null;
+      old.close(1000, 'Settings updated');
+    } catch {
+      // ignore
+    }
+  }
+
+  shouldBeConnected = true;
+  activeUrl = normalizedUrl;
+  activeToken = token;
   isConnecting = true;
   clearReconnect();
   notifyStatus('connecting');
 
   try {
-    const socket = new WebSocket(currentWsUrl);
+    const wsUrl = buildWsUrl(normalizedUrl, token);
+    const socket = new WebSocket(wsUrl);
     ws = socket;
 
     socket.onopen = () => {
       if (ws !== socket) return;
+      isConnecting = false;
       reconnectAttempt = 0;
+      clearReconnect();
       startHeartbeat(socket);
       notifyStatus('connected', '');
       socket.send(JSON.stringify({ type: 'ping' }));
@@ -151,13 +201,24 @@ function connectSocket() {
 
     socket.onclose = (event) => {
       if (ws !== socket) return;
+      isConnecting = false;
       stopHeartbeat();
       ws = null;
-      const closeInfo = `WS closed (${event.code}${event.reason ? `: ${event.reason}` : ''})`;
+      const closeInfo = `WS closed (${event.code}${event.reason ? ': ' + event.reason : ''})`;
+
       if (!shouldBeConnected) {
         notifyStatus('disconnected', '');
         return;
       }
+
+      // Code 4009 = Replaced by newer connection: stop reconnecting to prevent tug-of-war loops
+      if (event.code === 4009) {
+        shouldBeConnected = false;
+        clearReconnect();
+        notifyStatus('disconnected', closeInfo);
+        return;
+      }
+
       notifyStatus('reconnecting', closeInfo);
       scheduleReconnect();
     };
@@ -166,10 +227,9 @@ function connectSocket() {
       // onclose handles reconnect
     };
   } catch (err) {
+    isConnecting = false;
     notifyStatus('reconnecting', err instanceof Error ? err.message : String(err));
     scheduleReconnect();
-  } finally {
-    isConnecting = false;
   }
 }
 
@@ -177,51 +237,28 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg.type !== 'string') return false;
 
   if (msg.type === 'ws_connect') {
-    const nextUrl = String(msg.wsUrl || '');
-    if (!nextUrl) {
-      disconnectSocket();
-      sendResponse({ ok: true });
-      return false;
-    }
-    const urlChanged = nextUrl !== currentWsUrl;
-    currentWsUrl = nextUrl;
-    shouldBeConnected = true;
-
-    if (urlChanged && ws) {
-      const old = ws;
-      ws = null;
-      stopHeartbeat();
-      try {
-        old.onclose = null;
-        old.close(1000, 'Settings updated');
-      } catch {
-        // ignore
-      }
-    }
-
-    connectSocket();
-    sendResponse({ ok: true });
+    connectSocket({
+      relayUrl: msg.relayUrl,
+      pairingToken: msg.pairingToken,
+    });
+    sendResponse({ ok: true, status: getCurrentStatus() });
     return false;
   }
 
   if (msg.type === 'ws_disconnect') {
     disconnectSocket();
-    sendResponse({ ok: true });
+    sendResponse({ ok: true, status: 'disconnected' });
     return false;
   }
 
   if (msg.type === 'ws_ping_status') {
-    const status =
-      ws && ws.readyState === WebSocket.OPEN
-        ? 'connected'
-        : ws && ws.readyState === WebSocket.CONNECTING
-          ? 'connecting'
-          : shouldBeConnected
-            ? 'reconnecting'
-            : 'disconnected';
-    sendResponse({ status });
+    sendResponse({ status: getCurrentStatus() });
     return false;
   }
 
   return false;
 });
+
+chrome.runtime
+  .sendMessage({ target: 'background', type: 'offscreenReady' })
+  .catch(() => {});

@@ -31,6 +31,8 @@ app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false }));
 
 const httpServer = http.createServer(app);
+httpServer.keepAliveTimeout = 65_000;
+httpServer.headersTimeout = 66_000;
 const broker = new WsBroker(httpServer);
 
 const healthHandler = (_req: Request, res: Response) => {

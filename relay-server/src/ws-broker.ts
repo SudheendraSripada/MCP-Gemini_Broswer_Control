@@ -43,7 +43,6 @@ interface QueuedCommand {
 }
 
 const COMMAND_TIMEOUT_MS = 15_000;
-const SERVER_PING_INTERVAL_MS = 25_000;
 
 export class WsBroker {
   private wss: WebSocketServer;
@@ -52,20 +51,10 @@ export class WsBroker {
   private pending: PendingRequest | null = null;
   private queue: QueuedCommand[] = [];
   private processingQueue = false;
-  private heartbeatTimer: NodeJS.Timeout;
 
   constructor(server: HttpServer) {
     this.wss = new WebSocketServer({ server, path: '/ws', perMessageDeflate: false });
     this.wss.on('connection', (ws, req) => this.handleConnection(ws, req));
-    this.heartbeatTimer = setInterval(() => {
-      if (this.activeSocket && this.activeSocket.readyState === WebSocket.OPEN) {
-        try {
-          this.activeSocket.ping();
-        } catch {
-          // close event will clean up
-        }
-      }
-    }, SERVER_PING_INTERVAL_MS);
   }
 
   public isConnected(): boolean {
@@ -91,7 +80,7 @@ export class WsBroker {
       const stale = this.activeSocket;
       this.activeSocket = null;
       try {
-        stale.close(4000, 'Replaced by newer extension connection');
+        stale.close(4009, 'Replaced by newer connection');
       } catch {
         // Ignore errors closing stale socket
       }
@@ -101,12 +90,6 @@ export class WsBroker {
 
     ws.on('message', (data) => {
       this.handleMessage(ws, data.toString('utf8'));
-    });
-
-    ws.on('ping', (data) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.pong(data);
-      }
     });
 
     ws.on('close', () => {
@@ -242,7 +225,6 @@ export class WsBroker {
   }
 
   public close(): Promise<void> {
-    clearInterval(this.heartbeatTimer);
     return new Promise((resolve) => {
       if (this.pending) {
         clearTimeout(this.pending.timer);

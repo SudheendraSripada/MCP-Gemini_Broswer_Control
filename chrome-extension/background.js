@@ -30,6 +30,7 @@ const BANKING_BLOCKLIST = [
 ];
 
 let creatingOffscreen = null;
+let syncPromise = null;
 let swKeepaliveTimer = null;
 
 async function setStatus(status, lastError = undefined) {
@@ -343,21 +344,32 @@ async function handleCommand(action, params = {}) {
   throw new Error(`Unknown browser command: ${action}`);
 }
 
-async function syncConnection() {
-  const config = await getConfig();
-  if (!config.masterEnabled || !config.relayUrl || !config.pairingToken) {
-    stopSwKeepalive();
-    if (await hasOffscreenDocument()) {
-      chrome.runtime.sendMessage({ type: 'ws_disconnect' }).catch(() => {});
+function syncConnection() {
+  if (syncPromise) return syncPromise;
+  syncPromise = (async () => {
+    const config = await getConfig();
+    if (!config.masterEnabled || !config.relayUrl || !config.pairingToken) {
+      stopSwKeepalive();
+      if (await hasOffscreenDocument()) {
+        chrome.runtime.sendMessage({ type: 'ws_disconnect' }).catch(() => {});
+      }
+      await setStatus('disconnected', '');
+      return;
     }
-    await setStatus('disconnected', '');
-    return;
-  }
 
-  startSwKeepalive();
-  await ensureOffscreenDocument();
-  const wsUrl = buildWsUrl(config.relayUrl, config.pairingToken);
-  chrome.runtime.sendMessage({ type: 'ws_connect', wsUrl }).catch(() => {});
+    startSwKeepalive();
+    await ensureOffscreenDocument();
+    chrome.runtime
+      .sendMessage({
+        type: 'ws_connect',
+        relayUrl: config.relayUrl,
+        pairingToken: config.pairingToken,
+      })
+      .catch(() => {});
+  })().finally(() => {
+    syncPromise = null;
+  });
+  return syncPromise;
 }
 
 async function ensureAlarm() {
@@ -375,13 +387,16 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     return;
   }
   startSwKeepalive();
-  if (!(await hasOffscreenDocument())) {
-    await syncConnection();
-  }
+  await syncConnection();
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg.type !== 'string') return false;
+
+  if (msg.target === 'background' && msg.type === 'offscreenReady') {
+    void syncConnection();
+    return false;
+  }
 
   if (msg.target === 'background' && msg.type === 'offscreenStatus') {
     void setStatus(msg.status, msg.lastError);
