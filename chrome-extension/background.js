@@ -1,6 +1,6 @@
 const DEFAULT_ALLOWLIST = 'github.com, example.com, google.com';
 const ALARM_NAME = 'relay-keepalive';
-const HEARTBEAT_INTERVAL_MS = 20_000; // 20s keeps MV3 service worker & Render proxy awake
+const HEARTBEAT_INTERVAL_MS = 15_000; // 15s keeps MV3 service worker & Render proxy awake
 
 const BANKING_BLOCKLIST = [
   'chase.com',
@@ -35,9 +35,13 @@ let reconnectAttempt = 0;
 let reconnectTimer = null;
 let heartbeatTimer = null;
 
-async function setStatus(status) {
-  await chrome.storage.local.set({ connectionStatus: status });
-  chrome.runtime.sendMessage({ type: 'status_updated', status }).catch(() => {});
+async function setStatus(status, lastError = undefined) {
+  const patch = { connectionStatus: status };
+  if (lastError !== undefined) {
+    patch.lastError = lastError;
+  }
+  await chrome.storage.local.set(patch);
+  chrome.runtime.sendMessage({ type: 'status_updated', status, lastError }).catch(() => {});
 }
 
 async function appendActionLog(action, detail, ok) {
@@ -386,7 +390,7 @@ async function connect() {
       if (ws !== socket) return;
       reconnectAttempt = 0;
       startHeartbeat(socket);
-      await setStatus('connected');
+      await setStatus('connected', '');
       const activeTabCount = await getTabCount();
       socket.send(JSON.stringify({ type: 'status', activeTabCount }));
     };
@@ -431,19 +435,21 @@ async function connect() {
       }
     };
 
-    socket.onclose = async () => {
+    socket.onclose = async (event) => {
       if (ws !== socket) return;
       stopHeartbeat();
       ws = null;
+      const closeInfo = `WS closed (${event.code}${event.reason ? `: ${event.reason}` : ''})`;
       if (intentionalDisconnect) {
-        await setStatus('disconnected');
+        await setStatus('disconnected', '');
         return;
       }
       const latest = await getConfig();
       if (latest.masterEnabled) {
+        await setStatus('reconnecting', closeInfo);
         scheduleReconnect();
       } else {
-        await setStatus('disconnected');
+        await setStatus('disconnected', closeInfo);
       }
     };
 
@@ -459,8 +465,8 @@ async function connect() {
 
 async function ensureAlarm() {
   const existing = await chrome.alarms.get(ALARM_NAME);
-  if (!existing) {
-    chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+  if (!existing || existing.periodInMinutes !== 0.4) {
+    chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.4 });
   }
 }
 
@@ -477,11 +483,24 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((msg) => {
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === 'getStatus') {
+    const status =
+      ws && ws.readyState === WebSocket.OPEN
+        ? 'connected'
+        : ws && ws.readyState === WebSocket.CONNECTING
+          ? 'connecting'
+          : 'disconnected';
+    chrome.storage.local.get({ connectionStatus: status, lastError: '' }).then((data) => {
+      sendResponse({ connectionStatus: data.connectionStatus || status, lastError: data.lastError || '' });
+    });
+    return true;
+  }
   if (msg?.type === 'settings_updated') {
     disconnectSocket();
     void connect();
   }
+  return false;
 });
 
 chrome.runtime.onInstalled.addListener(() => {

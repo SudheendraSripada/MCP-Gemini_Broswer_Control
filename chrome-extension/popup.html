@@ -190,6 +190,18 @@
       margin-top: 6px;
       min-height: 14px;
     }
+    .last-error {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: var(--red);
+      background: rgba(248, 113, 113, 0.08);
+      border: 1px solid rgba(248, 113, 113, 0.25);
+      border-radius: 7px;
+      padding: 6px 9px;
+      margin-bottom: 10px;
+      display: none;
+      word-break: break-word;
+    }
   </style>
 </head>
 <body>
@@ -200,6 +212,7 @@
       <span id="statusText">Disconnected</span>
     </div>
   </div>
+  <div id="lastError" class="last-error"></div>
 
   <div class="card">
     <div class="row">

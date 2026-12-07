@@ -13,11 +13,22 @@ const els = {
   allowNonBanking: document.getElementById('allowNonBanking'),
   actionLog: document.getElementById('actionLog'),
   feedback: document.getElementById('feedback'),
+  lastError: document.getElementById('lastError'),
 };
 
 function setFeedback(text, isError = false) {
   els.feedback.textContent = text;
   els.feedback.style.color = isError ? '#f87171' : '#38bdf8';
+}
+
+function renderLastError(errText) {
+  if (errText) {
+    els.lastError.textContent = errText;
+    els.lastError.style.display = 'block';
+  } else {
+    els.lastError.textContent = '';
+    els.lastError.style.display = 'none';
+  }
 }
 
 function renderStatus(status) {
@@ -72,6 +83,7 @@ async function loadState() {
     allowlist: DEFAULT_ALLOWLIST,
     allowNonBanking: false,
     connectionStatus: 'Disconnected',
+    lastError: '',
     actionLog: [],
   });
   els.masterEnabled.checked = Boolean(data.masterEnabled);
@@ -80,7 +92,14 @@ async function loadState() {
   els.allowlist.value = data.allowlist ?? DEFAULT_ALLOWLIST;
   els.allowNonBanking.checked = Boolean(data.allowNonBanking);
   renderStatus(data.connectionStatus);
+  renderLastError(data.lastError);
   renderActionLog(data.actionLog);
+
+  chrome.runtime.sendMessage({ type: 'getStatus' }, (resp) => {
+    if (chrome.runtime.lastError || !resp) return;
+    renderStatus(resp.connectionStatus);
+    renderLastError(resp.lastError);
+  });
 }
 
 async function saveSettings(connectNow = true) {
@@ -158,6 +177,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.connectionStatus) {
     renderStatus(changes.connectionStatus.newValue);
   }
+  if (changes.lastError) {
+    renderLastError(changes.lastError.newValue);
+  }
   if (changes.actionLog) {
     renderActionLog(changes.actionLog.newValue);
   }
@@ -166,6 +188,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type === 'status_updated') {
     renderStatus(msg.status);
+    if (msg.lastError !== undefined) {
+      renderLastError(msg.lastError);
+    }
   }
 });
 

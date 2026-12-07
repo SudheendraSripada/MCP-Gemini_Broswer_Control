@@ -55,7 +55,7 @@ export class WsBroker {
   private heartbeatTimer: NodeJS.Timeout;
 
   constructor(server: HttpServer) {
-    this.wss = new WebSocketServer({ server, path: '/ws' });
+    this.wss = new WebSocketServer({ server, path: '/ws', perMessageDeflate: false });
     this.wss.on('connection', (ws, req) => this.handleConnection(ws, req));
     this.heartbeatTimer = setInterval(() => {
       if (this.activeSocket && this.activeSocket.readyState === WebSocket.OPEN) {
@@ -101,6 +101,12 @@ export class WsBroker {
 
     ws.on('message', (data) => {
       this.handleMessage(ws, data.toString('utf8'));
+    });
+
+    ws.on('ping', (data) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.pong(data);
+      }
     });
 
     ws.on('close', () => {
