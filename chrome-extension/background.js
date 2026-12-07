@@ -1,6 +1,7 @@
 const DEFAULT_ALLOWLIST = 'github.com, example.com, google.com';
 const ALARM_NAME = 'relay-keepalive';
-const HEARTBEAT_INTERVAL_MS = 15_000; // 15s keeps MV3 service worker & Render proxy awake
+const OFFSCREEN_PATH = 'offscreen.html';
+const SW_KEEPALIVE_MS = 20_000;
 
 const BANKING_BLOCKLIST = [
   'chase.com',
@@ -28,12 +29,8 @@ const BANKING_BLOCKLIST = [
   'kraken.com',
 ];
 
-let ws = null;
-let isConnecting = false;
-let intentionalDisconnect = false;
-let reconnectAttempt = 0;
-let reconnectTimer = null;
-let heartbeatTimer = null;
+let creatingOffscreen = null;
+let swKeepaliveTimer = null;
 
 async function setStatus(status, lastError = undefined) {
   const patch = { connectionStatus: status };
@@ -42,6 +39,55 @@ async function setStatus(status, lastError = undefined) {
   }
   await chrome.storage.local.set(patch);
   chrome.runtime.sendMessage({ type: 'status_updated', status, lastError }).catch(() => {});
+}
+
+function startSwKeepalive() {
+  if (swKeepaliveTimer) return;
+  swKeepaliveTimer = setInterval(() => {
+    chrome.runtime.getPlatformInfo(() => {
+      void chrome.runtime.lastError;
+    });
+  }, SW_KEEPALIVE_MS);
+}
+
+function stopSwKeepalive() {
+  if (swKeepaliveTimer) {
+    clearInterval(swKeepaliveTimer);
+    swKeepaliveTimer = null;
+  }
+}
+
+async function hasOffscreenDocument() {
+  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_PATH);
+  if (typeof chrome.runtime.getContexts === 'function') {
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [offscreenUrl],
+    });
+    return contexts.length > 0;
+  }
+  if (typeof chrome.offscreen?.hasDocument === 'function') {
+    return chrome.offscreen.hasDocument();
+  }
+  return false;
+}
+
+async function ensureOffscreenDocument() {
+  if (await hasOffscreenDocument()) return;
+  if (creatingOffscreen) {
+    await creatingOffscreen;
+    return;
+  }
+  creatingOffscreen = chrome.offscreen
+    .createDocument({
+      url: OFFSCREEN_PATH,
+      reasons: ['WORKERS'],
+      justification: 'Maintain persistent WebSocket connection to MCP Browser Relay',
+    })
+    .finally(() => {
+      creatingOffscreen = null;
+    });
+  await creatingOffscreen;
 }
 
 async function appendActionLog(action, detail, ok) {
@@ -297,176 +343,27 @@ async function handleCommand(action, params = {}) {
   throw new Error(`Unknown browser command: ${action}`);
 }
 
-function stopHeartbeat() {
-  if (heartbeatTimer) {
-    clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
-  }
-}
-
-function startHeartbeat(socket) {
-  stopHeartbeat();
-  heartbeatTimer = setInterval(async () => {
-    if (ws !== socket || socket.readyState !== WebSocket.OPEN) {
-      stopHeartbeat();
-      return;
+async function syncConnection() {
+  const config = await getConfig();
+  if (!config.masterEnabled || !config.relayUrl || !config.pairingToken) {
+    stopSwKeepalive();
+    if (await hasOffscreenDocument()) {
+      chrome.runtime.sendMessage({ type: 'ws_disconnect' }).catch(() => {});
     }
-    try {
-      const activeTabCount = await getTabCount();
-      socket.send(JSON.stringify({ type: 'ping', activeTabCount }));
-    } catch {
-      // onclose will handle reconnect
-    }
-  }, HEARTBEAT_INTERVAL_MS);
-}
-
-function disconnectSocket() {
-  intentionalDisconnect = true;
-  stopHeartbeat();
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  reconnectAttempt = 0;
-  if (ws) {
-    const old = ws;
-    ws = null;
-    try {
-      old.onclose = null;
-      old.close(1000, 'Master switch OFF');
-    } catch {
-      // ignore
-    }
-  }
-  void setStatus('disconnected');
-}
-
-function scheduleReconnect() {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  const delay = Math.min(15_000, 2000 * 2 ** Math.min(reconnectAttempt, 3));
-  reconnectAttempt += 1;
-  void setStatus('connecting');
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    void connect();
-  }, delay);
-}
-
-async function connect() {
-  if (isConnecting) return;
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    await setStatus('disconnected', '');
     return;
   }
 
-  isConnecting = true;
-  intentionalDisconnect = false;
-
-  try {
-    const config = await getConfig();
-    if (!config.masterEnabled || !config.relayUrl || !config.pairingToken) {
-      disconnectSocket();
-      return;
-    }
-
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-
-    const wsUrl = buildWsUrl(config.relayUrl, config.pairingToken);
-    await setStatus('connecting');
-
-    const socket = new WebSocket(wsUrl);
-    ws = socket;
-
-    socket.onopen = async () => {
-      if (ws !== socket) return;
-      reconnectAttempt = 0;
-      startHeartbeat(socket);
-      await setStatus('connected', '');
-      const activeTabCount = await getTabCount();
-      socket.send(JSON.stringify({ type: 'status', activeTabCount }));
-    };
-
-    socket.onmessage = async (event) => {
-      if (ws !== socket) return;
-      let msg;
-      try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-
-      if (msg.type === 'pong') return;
-
-      if (msg.type === 'command' && msg.requestId) {
-        try {
-          const result = await handleCommand(msg.action, msg.params);
-          const activeTabCount = await getTabCount();
-          await appendActionLog(msg.action, msg.params?.url || msg.params?.selector || 'ok', true);
-          socket.send(
-            JSON.stringify({
-              type: 'response',
-              requestId: msg.requestId,
-              ok: true,
-              result,
-              activeTabCount,
-            })
-          );
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          await appendActionLog(msg.action, message, false);
-          socket.send(
-            JSON.stringify({
-              type: 'response',
-              requestId: msg.requestId,
-              ok: false,
-              error: message,
-            })
-          );
-        }
-      }
-    };
-
-    socket.onclose = async (event) => {
-      if (ws !== socket) return;
-      stopHeartbeat();
-      ws = null;
-      const closeInfo = `WS closed (${event.code}${event.reason ? `: ${event.reason}` : ''})`;
-      if (intentionalDisconnect) {
-        await setStatus('disconnected', '');
-        return;
-      }
-      const latest = await getConfig();
-      if (latest.masterEnabled) {
-        await setStatus('reconnecting', closeInfo);
-        scheduleReconnect();
-      } else {
-        await setStatus('disconnected', closeInfo);
-      }
-    };
-
-    socket.onerror = () => {
-      // onclose handles reconnect
-    };
-  } catch {
-    scheduleReconnect();
-  } finally {
-    isConnecting = false;
-  }
+  startSwKeepalive();
+  await ensureOffscreenDocument();
+  const wsUrl = buildWsUrl(config.relayUrl, config.pairingToken);
+  chrome.runtime.sendMessage({ type: 'ws_connect', wsUrl }).catch(() => {});
 }
 
 async function ensureAlarm() {
   const existing = await chrome.alarms.get(ALARM_NAME);
-  if (!existing || existing.periodInMinutes !== 0.4) {
-    chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.4 });
+  if (!existing || existing.periodInMinutes !== 0.5) {
+    chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
   }
 }
 
@@ -474,44 +371,65 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== ALARM_NAME) return;
   const config = await getConfig();
   if (!config.masterEnabled) {
-    disconnectSocket();
+    stopSwKeepalive();
     return;
   }
-
-  if (!ws || ws.readyState === WebSocket.CLOSED) {
-    await connect();
+  startSwKeepalive();
+  if (!(await hasOffscreenDocument())) {
+    await syncConnection();
   }
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.type === 'getStatus') {
-    const status =
-      ws && ws.readyState === WebSocket.OPEN
-        ? 'connected'
-        : ws && ws.readyState === WebSocket.CONNECTING
-          ? 'connecting'
-          : 'disconnected';
-    chrome.storage.local.get({ connectionStatus: status, lastError: '' }).then((data) => {
-      sendResponse({ connectionStatus: data.connectionStatus || status, lastError: data.lastError || '' });
+  if (!msg || typeof msg.type !== 'string') return false;
+
+  if (msg.target === 'background' && msg.type === 'offscreenStatus') {
+    void setStatus(msg.status, msg.lastError);
+    return false;
+  }
+
+  if (msg.target === 'background' && msg.type === 'executeCommand') {
+    const { action, params } = msg.payload || {};
+    void (async () => {
+      try {
+        const result = await handleCommand(action, params);
+        const activeTabCount = await getTabCount();
+        await appendActionLog(action, params?.url || params?.selector || 'ok', true);
+        sendResponse({ ok: true, result, activeTabCount });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await appendActionLog(action, message, false);
+        sendResponse({ ok: false, error: message });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === 'getStatus') {
+    chrome.storage.local.get({ connectionStatus: 'disconnected', lastError: '' }).then((data) => {
+      sendResponse({
+        connectionStatus: data.connectionStatus || 'disconnected',
+        lastError: data.lastError || '',
+      });
     });
     return true;
   }
-  if (msg?.type === 'settings_updated') {
-    disconnectSocket();
-    void connect();
+
+  if (msg.type === 'settings_updated') {
+    void syncConnection();
   }
   return false;
 });
 
 chrome.runtime.onInstalled.addListener(() => {
   void ensureAlarm();
-  void connect();
+  void syncConnection();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   void ensureAlarm();
-  void connect();
+  void syncConnection();
 });
 
 void ensureAlarm();
-void connect();
+void syncConnection();
