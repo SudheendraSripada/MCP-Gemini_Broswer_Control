@@ -1,6 +1,6 @@
 const DEFAULT_ALLOWLIST = 'github.com, example.com, google.com';
 const ALARM_NAME = 'relay-keepalive';
-const PING_INTERVAL_MS = 4 * 60 * 1000; // 4 minutes
+const HEARTBEAT_INTERVAL_MS = 20_000; // 20s keeps MV3 service worker & Render proxy awake
 
 const BANKING_BLOCKLIST = [
   'chase.com',
@@ -29,12 +29,15 @@ const BANKING_BLOCKLIST = [
 ];
 
 let ws = null;
+let isConnecting = false;
+let intentionalDisconnect = false;
 let reconnectAttempt = 0;
 let reconnectTimer = null;
-let lastPingAt = 0;
+let heartbeatTimer = null;
 
 async function setStatus(status) {
   await chrome.storage.local.set({ connectionStatus: status });
+  chrome.runtime.sendMessage({ type: 'status_updated', status }).catch(() => {});
 }
 
 async function appendActionLog(action, detail, ok) {
@@ -290,58 +293,100 @@ async function handleCommand(action, params = {}) {
   throw new Error(`Unknown browser command: ${action}`);
 }
 
+function stopHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+function startHeartbeat(socket) {
+  stopHeartbeat();
+  heartbeatTimer = setInterval(async () => {
+    if (ws !== socket || socket.readyState !== WebSocket.OPEN) {
+      stopHeartbeat();
+      return;
+    }
+    try {
+      const activeTabCount = await getTabCount();
+      socket.send(JSON.stringify({ type: 'ping', activeTabCount }));
+    } catch {
+      // onclose will handle reconnect
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+}
+
 function disconnectSocket() {
+  intentionalDisconnect = true;
+  stopHeartbeat();
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
   reconnectAttempt = 0;
   if (ws) {
+    const old = ws;
+    ws = null;
     try {
-      ws.onclose = null;
-      ws.close(1000, 'Master switch OFF');
+      old.onclose = null;
+      old.close(1000, 'Master switch OFF');
     } catch {
       // ignore
     }
-    ws = null;
   }
-  void setStatus('Disconnected');
+  void setStatus('disconnected');
 }
 
 function scheduleReconnect() {
-  if (reconnectTimer) return;
-  const delay = Math.min(60_000, 1000 * 2 ** Math.min(reconnectAttempt, 6));
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  const delay = Math.min(15_000, 2000 * 2 ** Math.min(reconnectAttempt, 3));
   reconnectAttempt += 1;
-  void setStatus('Reconnecting');
+  void setStatus('connecting');
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    void connectIfEnabled();
+    void connect();
   }, delay);
 }
 
-async function connectIfEnabled() {
-  const config = await getConfig();
-  if (!config.masterEnabled || !config.relayUrl || !config.pairingToken) {
-    disconnectSocket();
-    return;
-  }
-
+async function connect() {
+  if (isConnecting) return;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
 
-  const wsUrl = buildWsUrl(config.relayUrl, config.pairingToken);
-  await setStatus(reconnectAttempt > 0 ? 'Reconnecting' : 'Disconnected');
+  isConnecting = true;
+  intentionalDisconnect = false;
 
   try {
+    const config = await getConfig();
+    if (!config.masterEnabled || !config.relayUrl || !config.pairingToken) {
+      disconnectSocket();
+      return;
+    }
+
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+
+    const wsUrl = buildWsUrl(config.relayUrl, config.pairingToken);
+    await setStatus('connecting');
+
     const socket = new WebSocket(wsUrl);
     ws = socket;
 
     socket.onopen = async () => {
       if (ws !== socket) return;
       reconnectAttempt = 0;
-      lastPingAt = Date.now();
-      await setStatus('Connected');
+      startHeartbeat(socket);
+      await setStatus('connected');
       const activeTabCount = await getTabCount();
       socket.send(JSON.stringify({ type: 'status', activeTabCount }));
     };
@@ -387,14 +432,18 @@ async function connectIfEnabled() {
     };
 
     socket.onclose = async () => {
-      if (ws === socket) {
-        ws = null;
+      if (ws !== socket) return;
+      stopHeartbeat();
+      ws = null;
+      if (intentionalDisconnect) {
+        await setStatus('disconnected');
+        return;
       }
       const latest = await getConfig();
       if (latest.masterEnabled) {
         scheduleReconnect();
       } else {
-        await setStatus('Disconnected');
+        await setStatus('disconnected');
       }
     };
 
@@ -403,6 +452,8 @@ async function connectIfEnabled() {
     };
   } catch {
     scheduleReconnect();
+  } finally {
+    isConnecting = false;
   }
 }
 
@@ -421,34 +472,27 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     return;
   }
 
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    await connectIfEnabled();
-    return;
-  }
-
-  if (Date.now() - lastPingAt >= PING_INTERVAL_MS) {
-    lastPingAt = Date.now();
-    const activeTabCount = await getTabCount();
-    ws.send(JSON.stringify({ type: 'ping', activeTabCount }));
+  if (!ws || ws.readyState === WebSocket.CLOSED) {
+    await connect();
   }
 });
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type === 'settings_updated') {
     disconnectSocket();
-    void connectIfEnabled();
+    void connect();
   }
 });
 
 chrome.runtime.onInstalled.addListener(() => {
   void ensureAlarm();
-  void connectIfEnabled();
+  void connect();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   void ensureAlarm();
-  void connectIfEnabled();
+  void connect();
 });
 
 void ensureAlarm();
-void connectIfEnabled();
+void connect();

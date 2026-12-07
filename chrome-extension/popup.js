@@ -21,9 +21,15 @@ function setFeedback(text, isError = false) {
 }
 
 function renderStatus(status) {
-  const s = status || 'Disconnected';
-  els.statusText.textContent = s;
-  els.statusPill.className = `status-pill ${s.toLowerCase()}`;
+  const normalized = String(status || 'disconnected').toLowerCase();
+  const labels = {
+    connected: 'Connected',
+    connecting: 'Connecting',
+    reconnecting: 'Reconnecting',
+    disconnected: 'Disconnected',
+  };
+  els.statusText.textContent = labels[normalized] || 'Disconnected';
+  els.statusPill.className = `status-pill ${labels[normalized] ? normalized : 'disconnected'}`;
 }
 
 function renderActionLog(logs) {
@@ -154,6 +160,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (changes.actionLog) {
     renderActionLog(changes.actionLog.newValue);
+  }
+});
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg?.type === 'status_updated') {
+    renderStatus(msg.status);
   }
 });
 
