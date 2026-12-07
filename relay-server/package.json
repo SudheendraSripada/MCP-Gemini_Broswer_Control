@@ -13,14 +13,12 @@
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
-    "express": "^5.1.0",
-    "ws": "^8.18.0",
-    "zod": "^3.24.0"
-  },
-  "devDependencies": {
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.0",
     "@types/ws": "^8.5.14",
-    "typescript": "^5.7.0"
+    "express": "^5.1.0",
+    "typescript": "^5.7.0",
+    "ws": "^8.18.0",
+    "zod": "^3.24.0"
   }
 }
