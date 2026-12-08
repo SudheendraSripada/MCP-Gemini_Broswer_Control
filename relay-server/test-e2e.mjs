@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WebSocket } from 'ws';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = 19224;
@@ -11,7 +10,7 @@ const BASE_URL = `http://127.0.0.1:${PORT}`;
 const MASTER_SECRET = 'e2e-test-master-secret-key-32bytes-min';
 const ADMIN_PASSWORD = 'e2e-test-admin-password';
 
-async function waitForServer(url, timeoutMs = 10_000) {
+async function waitForServer(url, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -43,7 +42,7 @@ async function run() {
     stderr += chunk.toString();
   });
 
-  let wsClient = null;
+  const pollAbort = new AbortController();
 
   try {
     await waitForServer(BASE_URL);
@@ -65,50 +64,36 @@ async function run() {
     assert.ok(pairingToken && pairingToken.split('.').length === 3);
     console.log('2. Extension pairing token issued');
 
-    // Connect simulated Chrome extension WebSocket
+    // Unauthenticated /api/poll must return 401
+    const unauthPoll = await fetch(`${BASE_URL}/api/poll`);
+    assert.equal(unauthPoll.status, 401);
+
     const mockTabs = [
       { id: 101, title: 'GitHub', url: 'https://github.com', active: true, windowId: 1 },
       { id: 102, title: 'Example Domain', url: 'https://example.com', active: false, windowId: 1 },
     ];
 
-    wsClient = new WebSocket(`ws://127.0.0.1:${PORT}/ws?token=${encodeURIComponent(pairingToken)}`);
-    await new Promise((resolve, reject) => {
-      wsClient.once('open', resolve);
-      wsClient.once('error', reject);
-    });
+    // Test superseding an older poll
+    const firstPollPromise = fetch(`${BASE_URL}/api/poll?activeTabCount=2`, {
+      headers: { Authorization: `Bearer ${pairingToken}` },
+    }).then((r) => r.json());
 
-    // Test ping/pong keepalive
-    const pongPromise = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Timed out waiting for pong')), 3000);
-      wsClient.once('message', (data) => {
-        clearTimeout(timer);
-        resolve(JSON.parse(data.toString('utf8')));
-      });
-    });
-    wsClient.send(JSON.stringify({ type: 'ping', activeTabCount: mockTabs.length }));
-    const pongMsg = await pongPromise;
-    assert.equal(pongMsg.type, 'pong');
+    // Wait briefly so the server registers the first poll
+    await new Promise((r) => setTimeout(r, 100));
 
-    // Handle incoming MCP commands
-    wsClient.on('message', (raw) => {
-      const msg = JSON.parse(raw.toString('utf8'));
-      if (msg.type === 'command' && msg.action === 'list_tabs') {
-        wsClient.send(
-          JSON.stringify({
-            type: 'response',
-            requestId: msg.requestId,
-            ok: true,
-            result: mockTabs,
-            activeTabCount: mockTabs.length,
-          })
-        );
-      }
-    });
+    // Start the active long-poll (superseding the first one)
+    const activePollPromise = fetch(`${BASE_URL}/api/poll?activeTabCount=${mockTabs.length}`, {
+      headers: { Authorization: `Bearer ${pairingToken}` },
+      signal: pollAbort.signal,
+    }).then((r) => r.json());
+
+    const supersededResp = await firstPollPromise;
+    assert.equal(supersededResp.type, 'superseded');
 
     const h1 = await fetch(`${BASE_URL}/health`).then((r) => r.json());
     assert.equal(h1.extensionConnected, true);
     assert.equal(h1.activeTabCount, 2);
-    console.log('3. Simulated Chrome extension connected & ping/pong verified');
+    console.log('3. Long-poll connected & superseded check verified');
 
     // Verify 401 WWW-Authenticate on unauthenticated /mcp
     const unauthMcp = await fetch(`${BASE_URL}/mcp`, {
@@ -216,7 +201,6 @@ async function run() {
     assert.ok(refreshed.access_token);
     console.log('4. OAuth 2.1 DCR + PKCE S256 + refresh flow verified');
 
-    // Helper for MCP JSON-RPC calls
     const mcpCall = async (id, method, params = {}) => {
       const res = await fetch(`${BASE_URL}/mcp`, {
         method: 'POST',
@@ -251,25 +235,41 @@ async function run() {
       'type_text',
     ]);
 
+    // Handle the incoming command on the active long-poll
+    const pollResponder = (async () => {
+      const cmd = await activePollPromise;
+      assert.equal(cmd.type, 'command');
+      assert.equal(cmd.method, 'list_tabs');
+      assert.ok(cmd.requestId);
+
+      const postRes = await fetch(`${BASE_URL}/api/result`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${pairingToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          requestId: cmd.requestId,
+          result: mockTabs,
+          activeTabCount: mockTabs.length,
+        }),
+      });
+      assert.equal(postRes.status, 200);
+    })();
+
     // MCP tools/call -> list_tabs
-    const callResp = await mcpCall(3, 'tools/call', {
-      name: 'list_tabs',
-      arguments: {},
-    });
+    const [callResp] = await Promise.all([
+      mcpCall(3, 'tools/call', { name: 'list_tabs', arguments: {} }),
+      pollResponder,
+    ]);
     assert.ok(!callResp.result.isError);
     const parsedTabs = JSON.parse(callResp.result.content[0].text);
     assert.deepEqual(parsedTabs, mockTabs);
-    console.log('5. MCP initialize, tools/list, and tools/call (list_tabs) verified');
+    console.log('5. MCP initialize, tools/list, and tools/call (list_tabs) via long-poll verified');
 
     console.log('\nALL E2E CHECKS PASSED');
   } finally {
-    if (wsClient) {
-      try {
-        wsClient.close();
-      } catch {
-        // ignore
-      }
-    }
+    pollAbort.abort();
     serverProc.kill('SIGTERM');
     if (stderr.trim()) {
       console.error('[server stderr]', stderr);

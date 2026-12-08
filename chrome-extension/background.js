@@ -404,16 +404,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.target === 'background' && msg.type === 'executeCommand') {
-    const { action, params } = msg.payload || {};
+    const { method, action, params } = msg.payload || {};
+    const cmdAction = method || action;
     void (async () => {
       try {
-        const result = await handleCommand(action, params);
+        const result = await handleCommand(cmdAction, params);
         const activeTabCount = await getTabCount();
-        await appendActionLog(action, params?.url || params?.selector || 'ok', true);
+        await appendActionLog(cmdAction, params?.url || params?.selector || 'ok', true);
         sendResponse({ ok: true, result, activeTabCount });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        await appendActionLog(action, message, false);
+        await appendActionLog(cmdAction, message, false);
         sendResponse({ ok: false, error: message });
       }
     })();

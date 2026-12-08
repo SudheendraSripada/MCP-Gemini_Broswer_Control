@@ -47,6 +47,7 @@ app.get('/', healthHandler);
 app.get('/health', healthHandler);
 
 app.use(createOAuthRouter());
+app.use(broker.createRouter());
 
 app.all('/mcp', requireGeminiBearerAuth, (req: Request, res: Response) => {
   void handleMcpRequest(req, res, broker).catch((err) => {

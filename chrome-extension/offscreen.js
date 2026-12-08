@@ -1,258 +1,257 @@
-const HEARTBEAT_INTERVAL_MS = 20_000;
+const FETCH_TIMEOUT_MS = 30_000;
 
-let ws = null;
 let activeUrl = '';
 let activeToken = '';
 let shouldBeConnected = false;
-let isConnecting = false;
+let isPolling = false;
+let loopGeneration = 0;
+let currentStatus = 'disconnected';
+let currentAbort = null;
+let backoffTimer = null;
+let backoffReject = null;
 let reconnectAttempt = 0;
-let reconnectTimer = null;
-let heartbeatTimer = null;
 
 function normalizeRelayUrl(rawUrl) {
   return String(rawUrl || '').trim().replace(/\/+$/, '');
 }
 
-function buildWsUrl(relayUrl, token) {
-  const normalized = normalizeRelayUrl(relayUrl);
-  const wsBase = normalized.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
-  return `${wsBase}/ws?token=${encodeURIComponent(token)}`;
-}
-
 function notifyStatus(status, lastError) {
+  currentStatus = status;
   chrome.runtime
     .sendMessage({ target: 'background', type: 'offscreenStatus', status, lastError })
     .catch(() => {});
 }
 
-function getCurrentStatus() {
-  if (ws && ws.readyState === WebSocket.OPEN) return 'connected';
-  if (ws && ws.readyState === WebSocket.CONNECTING) return 'connecting';
-  return shouldBeConnected ? 'reconnecting' : 'disconnected';
-}
-
-function stopHeartbeat() {
-  if (heartbeatTimer) {
-    clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
+function cancelBackoff() {
+  if (backoffTimer) {
+    clearTimeout(backoffTimer);
+    backoffTimer = null;
+  }
+  if (backoffReject) {
+    backoffReject();
+    backoffReject = null;
   }
 }
 
-function startHeartbeat(socket) {
-  stopHeartbeat();
-  heartbeatTimer = setInterval(() => {
-    if (ws !== socket || socket.readyState !== WebSocket.OPEN) {
-      stopHeartbeat();
-      return;
-    }
-    try {
-      socket.send(JSON.stringify({ type: 'ping' }));
-    } catch {
-      // onclose handles reconnect
-    }
-  }, HEARTBEAT_INTERVAL_MS);
+function sleepBackoff(ms) {
+  return new Promise((resolve) => {
+    cancelBackoff();
+    backoffReject = resolve;
+    backoffTimer = setTimeout(() => {
+      backoffTimer = null;
+      backoffReject = null;
+      resolve();
+    }, ms);
+  });
 }
 
-function clearReconnect() {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-}
-
-function disconnectSocket(reason = 'Master switch OFF') {
+function stopPolling() {
   shouldBeConnected = false;
-  clearReconnect();
-  stopHeartbeat();
+  loopGeneration += 1;
+  isPolling = false;
   reconnectAttempt = 0;
-  if (ws) {
-    const old = ws;
-    ws = null;
+  cancelBackoff();
+  if (currentAbort) {
     try {
-      old.onclose = null;
-      old.close(1000, reason);
+      currentAbort.abort();
     } catch {
       // ignore
     }
+    currentAbort = null;
   }
   activeUrl = '';
   activeToken = '';
   notifyStatus('disconnected', '');
 }
 
-function scheduleReconnect() {
-  clearReconnect();
-  if (!shouldBeConnected || !activeUrl || !activeToken) return;
-  const delay = Math.min(15_000, 2000 * 2 ** Math.min(reconnectAttempt, 3));
-  reconnectAttempt += 1;
-  notifyStatus('reconnecting');
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connectSocket({ relayUrl: activeUrl, pairingToken: activeToken });
-  }, delay);
+function executeInBackground(payload) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(
+      {
+        target: 'background',
+        type: 'executeCommand',
+        payload,
+      },
+      (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve({
+            ok: false,
+            error: chrome.runtime.lastError.message || 'Service worker error',
+          });
+          return;
+        }
+        resolve(resp || { ok: false, error: 'Empty response from service worker' });
+      }
+    );
+  });
 }
 
-function connectSocket({ relayUrl, pairingToken }) {
+async function postResult(baseUrl, token, payload) {
+  const res = await fetch(`${baseUrl}/api/result`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(`POST /api/result failed (HTTP ${res.status})`);
+  }
+}
+
+async function pollLoop(gen, baseUrl, token) {
+  isPolling = true;
+  notifyStatus('connecting');
+
+  try {
+    while (shouldBeConnected && gen === loopGeneration) {
+      const controller = new AbortController();
+      currentAbort = controller;
+      const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+
+      try {
+        const res = await fetch(`${baseUrl}/api/poll`, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+          signal: controller.signal,
+        });
+        clearTimeout(timeoutId);
+
+        if (currentAbort === controller) {
+          currentAbort = null;
+        }
+
+        if (!shouldBeConnected || gen !== loopGeneration) {
+          return;
+        }
+
+        if (res.status === 401) {
+          shouldBeConnected = false;
+          notifyStatus('disconnected', 'Invalid pairing token (401)');
+          return;
+        }
+
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+
+        const data = await res.json();
+        reconnectAttempt = 0;
+
+        if (data.type === 'superseded') {
+          // Newer poll took over; exit this duplicate loop without error
+          return;
+        }
+
+        if (data.type === 'noop') {
+          notifyStatus('connected', '');
+          continue;
+        }
+
+        if (data.type === 'command' && data.requestId) {
+          notifyStatus('connected', '');
+          const resp = await executeInBackground({
+            requestId: data.requestId,
+            method: data.method,
+            params: data.params,
+          });
+          await postResult(baseUrl, token, {
+            requestId: data.requestId,
+            result: resp.ok ? resp.result : undefined,
+            error: resp.ok ? undefined : resp.error || 'Extension command failed',
+            activeTabCount: resp.activeTabCount,
+          });
+          continue;
+        }
+      } catch (err) {
+        clearTimeout(timeoutId);
+        if (currentAbort === controller) {
+          currentAbort = null;
+        }
+
+        if (!shouldBeConnected || gen !== loopGeneration) {
+          return;
+        }
+
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        const errMsg = isAbort
+          ? 'Poll timed out'
+          : err instanceof Error
+            ? err.message
+            : String(err);
+
+        notifyStatus('reconnecting', errMsg);
+        const delay = Math.min(15_000, 2000 * 2 ** Math.min(reconnectAttempt, 3));
+        reconnectAttempt += 1;
+        await sleepBackoff(delay);
+      }
+    }
+  } finally {
+    if (gen === loopGeneration) {
+      isPolling = false;
+    }
+  }
+}
+
+function startPolling({ relayUrl, pairingToken }) {
   const normalizedUrl = normalizeRelayUrl(relayUrl);
   const token = String(pairingToken || '').trim();
 
   if (!normalizedUrl || !token) {
-    disconnectSocket('Missing relayUrl or pairingToken');
+    stopPolling();
     return;
   }
 
-  // Strictly idempotent: if already OPEN or CONNECTING with exact same URL & token, do nothing
-  if (
-    ws &&
-    (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) &&
-    activeUrl === normalizedUrl &&
-    activeToken === token
-  ) {
-    notifyStatus(getCurrentStatus());
+  // Idempotent: if already running with exact same URL and token, just report current status
+  if (shouldBeConnected && isPolling && activeUrl === normalizedUrl && activeToken === token) {
+    notifyStatus(currentStatus);
     return;
   }
 
-  if (isConnecting) return;
-
-  // Credentials changed while an older socket was open/connecting: close old cleanly first
-  if (ws) {
-    const old = ws;
-    ws = null;
-    stopHeartbeat();
+  // Stop any previous loop cleanly before starting a new one
+  if (currentAbort) {
     try {
-      old.onclose = null;
-      old.close(1000, 'Settings updated');
+      currentAbort.abort();
     } catch {
       // ignore
     }
+    currentAbort = null;
   }
+  cancelBackoff();
 
   shouldBeConnected = true;
   activeUrl = normalizedUrl;
   activeToken = token;
-  isConnecting = true;
-  clearReconnect();
-  notifyStatus('connecting');
+  reconnectAttempt = 0;
+  loopGeneration += 1;
+  const gen = loopGeneration;
 
-  try {
-    const wsUrl = buildWsUrl(normalizedUrl, token);
-    const socket = new WebSocket(wsUrl);
-    ws = socket;
-
-    socket.onopen = () => {
-      if (ws !== socket) return;
-      isConnecting = false;
-      reconnectAttempt = 0;
-      clearReconnect();
-      startHeartbeat(socket);
-      notifyStatus('connected', '');
-      socket.send(JSON.stringify({ type: 'ping' }));
-    };
-
-    socket.onmessage = (event) => {
-      if (ws !== socket) return;
-      let msg;
-      try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-
-      if (msg.type === 'pong') return;
-
-      if (msg.type === 'command' && msg.requestId) {
-        chrome.runtime.sendMessage(
-          {
-            target: 'background',
-            type: 'executeCommand',
-            payload: {
-              requestId: msg.requestId,
-              action: msg.action,
-              params: msg.params,
-            },
-          },
-          (resp) => {
-            if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
-            if (chrome.runtime.lastError) {
-              socket.send(
-                JSON.stringify({
-                  type: 'response',
-                  requestId: msg.requestId,
-                  ok: false,
-                  error: chrome.runtime.lastError.message || 'Service worker error',
-                })
-              );
-              return;
-            }
-            socket.send(
-              JSON.stringify({
-                type: 'response',
-                requestId: msg.requestId,
-                ok: Boolean(resp?.ok),
-                result: resp?.result,
-                error: resp?.error,
-                activeTabCount: resp?.activeTabCount,
-              })
-            );
-          }
-        );
-      }
-    };
-
-    socket.onclose = (event) => {
-      if (ws !== socket) return;
-      isConnecting = false;
-      stopHeartbeat();
-      ws = null;
-      const closeInfo = `WS closed (${event.code}${event.reason ? ': ' + event.reason : ''})`;
-
-      if (!shouldBeConnected) {
-        notifyStatus('disconnected', '');
-        return;
-      }
-
-      // Code 4009 = Replaced by newer connection: stop reconnecting to prevent tug-of-war loops
-      if (event.code === 4009) {
-        shouldBeConnected = false;
-        clearReconnect();
-        notifyStatus('disconnected', closeInfo);
-        return;
-      }
-
-      notifyStatus('reconnecting', closeInfo);
-      scheduleReconnect();
-    };
-
-    socket.onerror = () => {
-      // onclose handles reconnect
-    };
-  } catch (err) {
-    isConnecting = false;
-    notifyStatus('reconnecting', err instanceof Error ? err.message : String(err));
-    scheduleReconnect();
-  }
+  void pollLoop(gen, normalizedUrl, token);
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg.type !== 'string') return false;
 
   if (msg.type === 'ws_connect') {
-    connectSocket({
+    startPolling({
       relayUrl: msg.relayUrl,
       pairingToken: msg.pairingToken,
     });
-    sendResponse({ ok: true, status: getCurrentStatus() });
+    sendResponse({ ok: true, status: currentStatus });
     return false;
   }
 
   if (msg.type === 'ws_disconnect') {
-    disconnectSocket();
+    stopPolling();
     sendResponse({ ok: true, status: 'disconnected' });
     return false;
   }
 
   if (msg.type === 'ws_ping_status') {
-    sendResponse({ status: getCurrentStatus() });
+    sendResponse({ status: currentStatus });
     return false;
   }
 

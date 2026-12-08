@@ -1,32 +1,8 @@
 import crypto from 'node:crypto';
-import type { IncomingMessage } from 'node:http';
 import type { Server as HttpServer } from 'node:http';
-import { WebSocketServer, WebSocket } from 'ws';
+import type { Request, Response, Router } from 'express';
+import express from 'express';
 import { verifyJwt } from './auth.js';
-
-export interface ExtensionResponseMessage {
-  type: 'response';
-  requestId: string;
-  ok: boolean;
-  result?: unknown;
-  error?: string;
-  activeTabCount?: number;
-}
-
-export interface ExtensionPingMessage {
-  type: 'ping';
-  activeTabCount?: number;
-}
-
-export interface ExtensionStatusMessage {
-  type: 'status';
-  activeTabCount?: number;
-}
-
-type IncomingExtensionMessage =
-  | ExtensionResponseMessage
-  | ExtensionPingMessage
-  | ExtensionStatusMessage;
 
 interface PendingRequest {
   requestId: string;
@@ -42,110 +18,147 @@ interface QueuedCommand {
   reject: (err: Error) => void;
 }
 
+interface DispatchedCommand {
+  type: 'command';
+  requestId: string;
+  method: string;
+  params: Record<string, unknown>;
+}
+
 const COMMAND_TIMEOUT_MS = 15_000;
+const POLL_HOLD_MS = 20_000;
+const CONNECTED_GRACE_MS = 30_000;
 
 export class WsBroker {
-  private wss: WebSocketServer;
-  private activeSocket: WebSocket | null = null;
   private activeTabCount = 0;
+  private lastSeenAt = 0;
+  private waitingPoll: {
+    res: Response;
+    timer: NodeJS.Timeout;
+  } | null = null;
+  private readyCommand: DispatchedCommand | null = null;
   private pending: PendingRequest | null = null;
   private queue: QueuedCommand[] = [];
   private processingQueue = false;
 
-  constructor(server: HttpServer) {
-    this.wss = new WebSocketServer({ server, path: '/ws', perMessageDeflate: false });
-    this.wss.on('connection', (ws, req) => this.handleConnection(ws, req));
+  constructor(_server?: HttpServer) {
+    // HTTP long-polling uses Express routes via createRouter()
+  }
+
+  public isExtensionConnected(): boolean {
+    if (this.waitingPoll !== null) return true;
+    return this.lastSeenAt > 0 && Date.now() - this.lastSeenAt < CONNECTED_GRACE_MS;
   }
 
   public isConnected(): boolean {
-    return this.activeSocket !== null && this.activeSocket.readyState === WebSocket.OPEN;
+    return this.isExtensionConnected();
   }
 
   public getActiveTabCount(): number {
-    return this.isConnected() ? this.activeTabCount : 0;
+    return this.isExtensionConnected() ? this.activeTabCount : 0;
   }
 
-  private handleConnection(ws: WebSocket, req: IncomingMessage): void {
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    const token = url.searchParams.get('token') ?? '';
-    const payload = verifyJwt(token, 'extension');
-
-    if (!payload) {
-      ws.close(4001, 'Unauthorized: invalid or expired extension pairing token');
-      return;
+  private extractExtensionToken(req: Request): string {
+    const authHeader = req.headers.authorization ?? '';
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+    if (match?.[1]) {
+      return match[1].trim();
     }
+    const queryToken = req.query.token;
+    return typeof queryToken === 'string' ? queryToken.trim() : '';
+  }
 
-    // Replace any older stale socket cleanly
-    if (this.activeSocket && this.activeSocket !== ws) {
-      const stale = this.activeSocket;
-      this.activeSocket = null;
-      try {
-        stale.close(4009, 'Replaced by newer connection');
-      } catch {
-        // Ignore errors closing stale socket
+  public createRouter(): Router {
+    const router = express.Router();
+
+    const requireExtensionAuth = (req: Request, res: Response): boolean => {
+      const token = this.extractExtensionToken(req);
+      const payload = verifyJwt(token, 'extension');
+      if (!payload) {
+        res.status(401).json({ error: 'Unauthorized: invalid or expired extension pairing token' });
+        return false;
       }
-    }
+      return true;
+    };
 
-    this.activeSocket = ws;
+    router.get('/api/poll', (req: Request, res: Response) => {
+      if (!requireExtensionAuth(req, res)) return;
 
-    ws.on('message', (data) => {
-      this.handleMessage(ws, data.toString('utf8'));
-    });
+      this.lastSeenAt = Date.now();
+      const tabCountParam = Number(req.query.activeTabCount);
+      if (Number.isFinite(tabCountParam) && tabCountParam >= 0) {
+        this.activeTabCount = tabCountParam;
+      }
 
-    ws.on('close', () => {
-      if (this.activeSocket === ws) {
-        this.activeSocket = null;
-        this.activeTabCount = 0;
-        if (this.pending) {
-          clearTimeout(this.pending.timer);
-          const { reject } = this.pending;
-          this.pending = null;
-          reject(new Error('Chrome extension disconnected while executing command.'));
+      // If an MCP command is already queued, deliver it immediately
+      if (this.readyCommand) {
+        const cmd = this.readyCommand;
+        this.readyCommand = null;
+        res.json(cmd);
+        return;
+      }
+
+      // Supersede any older waiting poll cleanly
+      if (this.waitingPoll) {
+        const prev = this.waitingPoll;
+        this.waitingPoll = null;
+        clearTimeout(prev.timer);
+        if (!prev.res.headersSent) {
+          prev.res.json({ type: 'superseded' });
         }
       }
+
+      const timer = setTimeout(() => {
+        if (this.waitingPoll?.res === res) {
+          this.waitingPoll = null;
+          this.lastSeenAt = Date.now();
+          if (!res.headersSent) {
+            res.json({ type: 'noop' });
+          }
+        }
+      }, POLL_HOLD_MS);
+
+      this.waitingPoll = { res, timer };
+
+      req.on('close', () => {
+        if (this.waitingPoll?.res === res) {
+          clearTimeout(timer);
+          this.waitingPoll = null;
+        }
+      });
     });
 
-    ws.on('error', () => {
-      // Errors are followed by 'close'
+    router.post('/api/result', (req: Request, res: Response) => {
+      if (!requireExtensionAuth(req, res)) return;
+
+      this.lastSeenAt = Date.now();
+      const body = (req.body ?? {}) as {
+        requestId?: string;
+        result?: unknown;
+        error?: string;
+        activeTabCount?: number;
+      };
+
+      if (typeof body.activeTabCount === 'number' && body.activeTabCount >= 0) {
+        this.activeTabCount = body.activeTabCount;
+      }
+
+      if (this.pending && body.requestId === this.pending.requestId) {
+        const current = this.pending;
+        this.pending = null;
+        clearTimeout(current.timer);
+
+        if (body.error) {
+          current.reject(new Error(body.error));
+        } else {
+          current.resolve(body.result);
+        }
+      }
+
+      res.json({ ok: true });
     });
-  }
 
-  private handleMessage(ws: WebSocket, raw: string): void {
-    if (ws !== this.activeSocket) return;
-
-    let msg: IncomingExtensionMessage;
-    try {
-      msg = JSON.parse(raw) as IncomingExtensionMessage;
-    } catch {
-      return;
-    }
-
-    if (typeof msg.activeTabCount === 'number') {
-      this.activeTabCount = msg.activeTabCount;
-    }
-
-    if (msg.type === 'ping') {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
-      }
-      return;
-    }
-
-    if (msg.type === 'status') {
-      return;
-    }
-
-    if (msg.type === 'response' && this.pending && msg.requestId === this.pending.requestId) {
-      const current = this.pending;
-      this.pending = null;
-      clearTimeout(current.timer);
-
-      if (msg.ok) {
-        current.resolve(msg.result);
-      } else {
-        current.reject(new Error(msg.error || 'Extension command failed'));
-      }
-    }
+    return router;
   }
 
   /**
@@ -187,7 +200,7 @@ export class WsBroker {
   }
 
   private executeSingle(action: string, params: Record<string, unknown>): Promise<unknown> {
-    if (!this.isConnected() || !this.activeSocket) {
+    if (!this.isExtensionConnected()) {
       return Promise.reject(
         new Error(
           'Chrome extension is not connected. Open the extension popup and ensure the Master Switch is ON.'
@@ -196,42 +209,55 @@ export class WsBroker {
     }
 
     const requestId = crypto.randomUUID();
+    const command: DispatchedCommand = {
+      type: 'command',
+      requestId,
+      method: action,
+      params,
+    };
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pending?.requestId === requestId) {
           this.pending = null;
         }
+        if (this.readyCommand?.requestId === requestId) {
+          this.readyCommand = null;
+        }
         reject(new Error(`Browser command "${action}" timed out after ${COMMAND_TIMEOUT_MS / 1000}s.`));
       }, COMMAND_TIMEOUT_MS);
 
       this.pending = { requestId, resolve, reject, timer };
 
-      try {
-        this.activeSocket!.send(
-          JSON.stringify({
-            type: 'command',
-            requestId,
-            action,
-            params,
-          })
-        );
-      } catch (err) {
-        clearTimeout(timer);
-        this.pending = null;
-        reject(err instanceof Error ? err : new Error(String(err)));
+      if (this.waitingPoll) {
+        const { res, timer: pollTimer } = this.waitingPoll;
+        this.waitingPoll = null;
+        clearTimeout(pollTimer);
+        this.lastSeenAt = Date.now();
+        if (!res.headersSent) {
+          res.json(command);
+          return;
+        }
       }
+
+      // Extension is between polls; it will pick this up on its next GET /api/poll
+      this.readyCommand = command;
     });
   }
 
   public close(): Promise<void> {
-    return new Promise((resolve) => {
-      if (this.pending) {
-        clearTimeout(this.pending.timer);
-        this.pending.reject(new Error('Relay server shutting down'));
-        this.pending = null;
+    if (this.waitingPoll) {
+      clearTimeout(this.waitingPoll.timer);
+      if (!this.waitingPoll.res.headersSent) {
+        this.waitingPoll.res.json({ type: 'noop' });
       }
-      this.wss.close(() => resolve());
-    });
+      this.waitingPoll = null;
+    }
+    if (this.pending) {
+      clearTimeout(this.pending.timer);
+      this.pending.reject(new Error('Relay server shutting down'));
+      this.pending = null;
+    }
+    return Promise.resolve();
   }
 }
