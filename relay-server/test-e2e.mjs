@@ -52,17 +52,50 @@ async function run() {
     const h0 = await fetch(`${BASE_URL}/health`).then((r) => r.json());
     assert.equal(h0.status, 'ok');
     assert.equal(h0.extensionConnected, false);
+    assert.equal(h0.freefallConnected, false);
 
-    // Pair token endpoint
+    // Pair token endpoint (extension default + freefall role + invalid role)
     const pairRes = await fetch(`${BASE_URL}/api/pair-token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ password: ADMIN_PASSWORD }),
     });
     assert.equal(pairRes.status, 200);
-    const { token: pairingToken } = await pairRes.json();
+    const { token: pairingToken, role: extRole } = await pairRes.json();
+    assert.equal(extRole, 'extension');
     assert.ok(pairingToken && pairingToken.split('.').length === 3);
-    console.log('2. Extension pairing token issued');
+
+    const ffPairRes = await fetch(`${BASE_URL}/api/pair-token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: ADMIN_PASSWORD, role: 'freefall' }),
+    });
+    assert.equal(ffPairRes.status, 200);
+    const { token: freefallToken, role: ffRole } = await ffPairRes.json();
+    assert.equal(ffRole, 'freefall');
+    assert.ok(freefallToken && freefallToken.split('.').length === 3);
+
+    const badRoleRes = await fetch(`${BASE_URL}/api/pair-token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: ADMIN_PASSWORD, role: 'admin' }),
+    });
+    assert.equal(badRoleRes.status, 400);
+
+    // Freefall token in query string must be rejected (header-only)
+    const queryFfPoll = await fetch(`${BASE_URL}/api/poll?token=${encodeURIComponent(freefallToken)}`);
+    assert.equal(queryFfPoll.status, 401);
+
+    // Cross-role isolation: tokens cannot access another role's slot
+    const crossExtToFf = await fetch(`${BASE_URL}/api/poll?role=freefall`, {
+      headers: { Authorization: `Bearer ${pairingToken}` },
+    });
+    assert.equal(crossExtToFf.status, 403);
+    const crossFfToExt = await fetch(`${BASE_URL}/api/poll?role=extension`, {
+      headers: { Authorization: `Bearer ${freefallToken}` },
+    });
+    assert.equal(crossFfToExt.status, 403);
+    console.log('2. Extension & Freefall pairing tokens issued and scoped');
 
     // Unauthenticated /api/poll must return 401
     const unauthPoll = await fetch(`${BASE_URL}/api/poll`);
@@ -229,11 +262,25 @@ async function run() {
     assert.deepEqual(toolNames, [
       'click_element',
       'close_tab',
+      'freefall_act',
+      'freefall_decide',
+      'freefall_observe',
+      'freefall_point',
+      'freefall_run_task',
+      'freefall_set_mode',
+      'freefall_stop',
+      'freefall_task_status',
+      'freefall_tasks',
       'get_page_text',
       'list_tabs',
       'navigate_tab',
       'type_text',
     ]);
+
+    // While Freefall bridge is disconnected, Freefall calls fail cleanly without breaking Chrome
+    const offlineFfResp = await mcpCall(3, 'tools/call', { name: 'freefall_observe', arguments: {} });
+    assert.equal(offlineFfResp.result.isError, true);
+    assert.ok(offlineFfResp.result.content[0].text.includes('Freefall local bridge is not connected'));
 
     // Handle the incoming command on the active long-poll
     const pollResponder = (async () => {
@@ -259,13 +306,98 @@ async function run() {
 
     // MCP tools/call -> list_tabs
     const [callResp] = await Promise.all([
-      mcpCall(3, 'tools/call', { name: 'list_tabs', arguments: {} }),
+      mcpCall(4, 'tools/call', { name: 'list_tabs', arguments: {} }),
       pollResponder,
     ]);
     assert.ok(!callResp.result.isError);
     const parsedTabs = JSON.parse(callResp.result.content[0].text);
     assert.deepEqual(parsedTabs, mockTabs);
     console.log('5. MCP initialize, tools/list, and tools/call (list_tabs) via long-poll verified');
+
+    // Freefall long-poll flow: native image+text passthrough for freefall_observe
+    const ffPoll1 = fetch(`${BASE_URL}/api/poll`, {
+      headers: { Authorization: `Bearer ${freefallToken}` },
+      signal: pollAbort.signal,
+    }).then((r) => r.json());
+
+    await new Promise((r) => setTimeout(r, 100));
+    const h2 = await fetch(`${BASE_URL}/health`).then((r) => r.json());
+    assert.equal(h2.extensionConnected, true);
+    assert.equal(h2.freefallConnected, true);
+
+    const mockJpegB64 = Buffer.from('fake-jpeg-bytes').toString('base64');
+    const ffObserveResponder = (async () => {
+      const cmd = await ffPoll1;
+      assert.equal(cmd.type, 'command');
+      assert.equal(cmd.method, 'freefall_observe');
+
+      const postRes = await fetch(`${BASE_URL}/api/result`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${freefallToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          requestId: cmd.requestId,
+          result: {
+            content: [
+              { type: 'text', text: JSON.stringify({ seq: 42, mode: 'dry-run', label: 'idle', tasks: [] }) },
+              { type: 'image', data: mockJpegB64, mimeType: 'image/jpeg' },
+            ],
+            isError: false,
+          },
+        }),
+      });
+      assert.equal(postRes.status, 200);
+    })();
+
+    const [ffObsResp] = await Promise.all([
+      mcpCall(5, 'tools/call', { name: 'freefall_observe', arguments: {} }),
+      ffObserveResponder,
+    ]);
+    assert.ok(!ffObsResp.result.isError);
+    assert.equal(ffObsResp.result.content.length, 2);
+    assert.equal(ffObsResp.result.content[0].type, 'text');
+    assert.equal(JSON.parse(ffObsResp.result.content[0].text).seq, 42);
+    assert.equal(ffObsResp.result.content[1].type, 'image');
+    assert.equal(ffObsResp.result.content[1].mimeType, 'image/jpeg');
+    assert.equal(ffObsResp.result.content[1].data, mockJpegB64);
+
+    // Freefall structuredContent fallback (freefall_tasks returning content: [] + structuredContent.result)
+    const ffPoll2 = fetch(`${BASE_URL}/api/poll`, {
+      headers: { Authorization: `Bearer ${freefallToken}` },
+      signal: pollAbort.signal,
+    }).then((r) => r.json());
+
+    const ffTasksResponder = (async () => {
+      const cmd = await ffPoll2;
+      assert.equal(cmd.type, 'command');
+      assert.equal(cmd.method, 'freefall_tasks');
+      const postRes = await fetch(`${BASE_URL}/api/result`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${freefallToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          requestId: cmd.requestId,
+          result: {
+            content: [],
+            structuredContent: { result: [{ id: 1, status: 'done' }] },
+            isError: false,
+          },
+        }),
+      });
+      assert.equal(postRes.status, 200);
+    })();
+
+    const [ffTasksResp] = await Promise.all([
+      mcpCall(6, 'tools/call', { name: 'freefall_tasks', arguments: {} }),
+      ffTasksResponder,
+    ]);
+    assert.ok(!ffTasksResp.result.isError);
+    assert.deepEqual(JSON.parse(ffTasksResp.result.content[0].text), [{ id: 1, status: 'done' }]);
+    console.log('6. Freefall isolated poll, freefall_observe image passthrough, and structuredContent fallback verified');
 
     console.log('\nALL E2E CHECKS PASSED');
   } finally {

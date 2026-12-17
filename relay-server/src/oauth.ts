@@ -2,11 +2,12 @@ import type { Request, Response, Router } from 'express';
 import express from 'express';
 import {
   type AuthCodeJwtPayload,
+  type ClientBridgeRole,
   type ClientJwtPayload,
   type GeminiJwtPayload,
   signAuthCode,
   signClientCredentials,
-  signExtensionToken,
+  signClientToken,
   signGeminiTokens,
   verifyAdminPassword,
   verifyClientSecret,
@@ -394,9 +395,9 @@ export function createOAuthRouter(): Router {
     });
   });
 
-  // Chrome Extension Pairing Token Endpoint
+  // Client Pairing Token Endpoint (Chrome extension or Freefall bridge)
   router.post('/api/pair-token', (req: Request, res: Response) => {
-    const body = (req.body ?? {}) as { password?: string };
+    const body = (req.body ?? {}) as { password?: string; role?: unknown };
     const headerPassword = req.headers['x-admin-password'];
     const candidate =
       typeof body.password === 'string'
@@ -410,7 +411,16 @@ export function createOAuthRouter(): Router {
       return;
     }
 
-    res.json(signExtensionToken());
+    const rawRole = body.role ?? 'extension';
+    if (rawRole !== 'extension' && rawRole !== 'freefall') {
+      res.status(400).json({
+        error: 'invalid_role',
+        error_description: 'Supported roles: extension, freefall.',
+      });
+      return;
+    }
+
+    res.json(signClientToken(rawRole as ClientBridgeRole));
   });
 
   return router;

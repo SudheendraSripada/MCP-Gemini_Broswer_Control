@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 
-export type JwtRole = 'client' | 'auth_code' | 'gemini' | 'extension';
+export type ClientBridgeRole = 'extension' | 'freefall';
+export type JwtRole = 'client' | 'auth_code' | 'gemini' | ClientBridgeRole;
 
 export interface BaseJwtPayload {
   role: JwtRole;
@@ -30,9 +31,13 @@ export interface GeminiJwtPayload extends BaseJwtPayload {
   scope: string;
 }
 
-export interface ExtensionJwtPayload extends BaseJwtPayload {
-  role: 'extension';
+export interface ClientBridgeJwtPayload extends BaseJwtPayload {
+  role: ClientBridgeRole;
   jti: string;
+}
+
+export interface ExtensionJwtPayload extends ClientBridgeJwtPayload {
+  role: 'extension';
 }
 
 const JWT_HEADER_B64 = Buffer.from(
@@ -221,14 +226,22 @@ export function signGeminiTokens(clientId: string, scope = 'mcp:tools'): {
   };
 }
 
-export function signExtensionToken(): { token: string; expiresIn: number } {
+export function signClientToken(role: ClientBridgeRole = 'extension'): {
+  token: string;
+  expiresIn: number;
+  role: ClientBridgeRole;
+} {
   const expiresIn = 365 * 86400; // 1 year
   const token = signJwt(
     {
-      role: 'extension' as const,
+      role,
       jti: crypto.randomUUID(),
     },
     expiresIn
   );
-  return { token, expiresIn };
+  return { token, expiresIn, role };
+}
+
+export function signExtensionToken(): { token: string; expiresIn: number; role: ClientBridgeRole } {
+  return signClientToken('extension');
 }

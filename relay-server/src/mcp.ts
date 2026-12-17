@@ -162,6 +162,160 @@ function createMcpServer(broker: WsBroker): McpServer {
     }
   );
 
+  type McpContentBlock =
+    | { type: 'text'; text: string }
+    | { type: 'image'; data: string; mimeType: string };
+
+  const formatFreefallResult = (raw: unknown): { content: McpContentBlock[]; isError?: boolean } => {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const obj = raw as {
+        content?: unknown;
+        structuredContent?: unknown;
+        isError?: unknown;
+      };
+      const isError = obj.isError === true;
+      const blocks: McpContentBlock[] = [];
+
+      if (Array.isArray(obj.content)) {
+        for (const item of obj.content) {
+          if (!item || typeof item !== 'object') continue;
+          const entry = item as Record<string, unknown>;
+          if (entry.type === 'text' && typeof entry.text === 'string') {
+            blocks.push({ type: 'text', text: entry.text });
+          } else if (
+            entry.type === 'image' &&
+            typeof entry.data === 'string' &&
+            typeof entry.mimeType === 'string'
+          ) {
+            blocks.push({ type: 'image', data: entry.data, mimeType: entry.mimeType });
+          }
+        }
+      }
+
+      if (blocks.length > 0) {
+        return isError ? { isError: true, content: blocks } : { content: blocks };
+      }
+
+      if (obj.structuredContent !== undefined) {
+        const sc = obj.structuredContent as Record<string, unknown> | null;
+        const payload = sc && typeof sc === 'object' && 'result' in sc ? sc.result : obj.structuredContent;
+        const formatted = formatResult(payload);
+        return isError ? { isError: true, content: formatted.content } : formatted;
+      }
+
+      if (isError) {
+        return { isError: true, content: formatResult(raw).content };
+      }
+    }
+
+    return formatResult(raw);
+  };
+
+  const callFreefall = async (toolName: string, args: Record<string, unknown> = {}) => {
+    try {
+      const result = await broker.sendFreefallCommand(toolName, args);
+      return formatFreefallResult(result);
+    } catch (err) {
+      return formatError(err);
+    }
+  };
+
+  const freefallModeEnum = z.enum(['dry-run', 'background', 'drive', 'guide']);
+
+  server.tool(
+    'freefall_observe',
+    'Return the latest desktop/app JPEG screenshot, frame sequence, mode, label, and task states from Freefall.',
+    {},
+    async () => callFreefall('freefall_observe')
+  );
+
+  server.tool(
+    'freefall_run_task',
+    'Start a Freefall task in the specified mode (or current mode; dry-run without the app). Poll freefall_task_status with task id.',
+    {
+      text: z.string().min(1).describe('Task instruction for Freefall to execute.'),
+      mode: freefallModeEnum.optional().describe('Execution mode: dry-run, background, drive, or guide.'),
+      provider: z.string().optional().describe('Optional provider:model override.'),
+      decider: z.string().optional().describe('Optional safety decider override.'),
+    },
+    async ({ text, mode, provider, decider }) =>
+      callFreefall('freefall_run_task', {
+        text,
+        mode,
+        provider,
+        decider,
+      })
+  );
+
+  server.tool(
+    'freefall_task_status',
+    'Look up one Freefall task by numeric ID, including notes and completion state.',
+    {
+      id: z.number().int().describe('Numeric task ID returned by freefall_run_task.'),
+    },
+    async ({ id }) => callFreefall('freefall_task_status', { id })
+  );
+
+  server.tool(
+    'freefall_tasks',
+    'List active, queued, done, and stopped Freefall tasks in the current session.',
+    {},
+    async () => callFreefall('freefall_tasks')
+  );
+
+  server.tool(
+    'freefall_act',
+    'Run validated Freefall command lines in order through safety in the current mode (coordinates in JPEG pixels).',
+    {
+      lines: z.array(z.string()).describe('Ordered Freefall command lines to execute.'),
+    },
+    async ({ lines }) => callFreefall('freefall_act', { lines })
+  );
+
+  server.tool(
+    'freefall_point',
+    'Hand one short mouse step (e.g. Click the Apply button) to Freefall pointer lane (Dexter).',
+    {
+      instruction: z.string().min(1).describe('Short mouse instruction for the pointer lane.'),
+    },
+    async ({ instruction }) => callFreefall('freefall_point', { instruction })
+  );
+
+  server.tool(
+    'freefall_decide',
+    'Ask predicate, choice, or score questions about the current screen without acting.',
+    {
+      questions: z
+        .array(
+          z.object({
+            name: z.string().min(1).describe('Question identifier.'),
+            kind: z.enum(['predicate', 'choice', 'score']).describe('Decision type.'),
+            instructions: z.string().min(1).describe('Question prompt about the screen.'),
+            options: z.array(z.string()).optional().describe('Allowed choices when kind is choice.'),
+            levels: z.number().int().min(2).max(10).optional().describe('Scale levels (2-10) when kind is score.'),
+          })
+        )
+        .describe('Decision questions to evaluate against the current frame.'),
+    },
+    async ({ questions }) => callFreefall('freefall_decide', { questions })
+  );
+
+  server.tool(
+    'freefall_stop',
+    'Cancel the current Freefall task and pending commands. A fresh frame is required to resume.',
+    {},
+    async () => callFreefall('freefall_stop')
+  );
+
+  server.tool(
+    'freefall_set_mode',
+    'Select a supported Freefall input mode while idle. Only the desktop app can grant drive consent.',
+    {
+      mode: freefallModeEnum.describe('Target Freefall mode: dry-run, background, drive, or guide.'),
+    },
+    async ({ mode }) => callFreefall('freefall_set_mode', { mode })
+  );
+
   return server;
 }
 
